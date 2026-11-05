@@ -10,15 +10,17 @@ enum ProximityLevel { veryFar, far, approaching, near, veryNear, hot }
 
 class AppConfig {
   const AppConfig._();
-  // Troque pelo IP do computador na mesma rede Wi-Fi do celular.
   static const baseUrl = String.fromEnvironment(
     'API_URL',
-    defaultValue: 'http://192.168.1.103:3000',
+    defaultValue: 'https://busca-ao-tesouro-servidor.onrender.com',
   );
   static const socketUrl = String.fromEnvironment(
     'SOCKET_URL',
-    defaultValue: 'http://192.168.1.103:3000',
+    defaultValue: baseUrl,
   );
+  static const adminToken = String.fromEnvironment('ADMIN_TOKEN');
+  // Permite aguardar a inicialização do backend hospedado.
+  static const requestTimeout = Duration(seconds: 90);
 }
 
 class GameSession {
@@ -126,24 +128,38 @@ abstract class GameRepository {
 }
 
 class ApiGameRepository implements GameRepository {
-  ApiGameRepository({Dio? dio})
-    : _dio =
+  ApiGameRepository({Dio? dio, String adminToken = AppConfig.adminToken})
+    : _adminToken = adminToken,
+      _dio =
           dio ??
           Dio(
             BaseOptions(
               baseUrl: AppConfig.baseUrl,
-              connectTimeout: const Duration(seconds: 8),
-              receiveTimeout: const Duration(seconds: 8),
+              connectTimeout: AppConfig.requestTimeout,
+              receiveTimeout: AppConfig.requestTimeout,
             ),
           );
   final Dio _dio;
+  final String _adminToken;
+
+  Options _adminOptions() {
+    if (_adminToken.trim().isEmpty) {
+      throw StateError(
+        'Configure ADMIN_TOKEN para iniciar ou encerrar partidas.',
+      );
+    }
+    return Options(headers: {'x-admin-token': _adminToken});
+  }
+
   @override
-  Future<GameSession> startGame() async =>
-      GameSession.fromJson(asMap((await _dio.post('/api/game/start')).data));
+  Future<GameSession> startGame() async => GameSession.fromJson(
+    asMap((await _dio.post('/api/game/start', options: _adminOptions())).data),
+  );
   @override
   Future<void> endGame() async {
-    await _dio.post('/api/game/end');
+    await _dio.post('/api/game/end', options: _adminOptions());
   }
+
   @override
   Future<GameSession> state(String gameId) async =>
       GameSession.fromJson(asMap((await _dio.get('/api/game')).data));
@@ -158,6 +174,8 @@ class ApiGameRepository implements GameRepository {
           AppConfig.socketUrl,
           io.OptionBuilder()
               .setTransports(['websocket'])
+              .setTimeout(AppConfig.requestTimeout.inMilliseconds)
+              .enableForceNew()
               .enableReconnection()
               .disableAutoConnect()
               .build(),

@@ -29,9 +29,11 @@ class GameController extends ChangeNotifier {
       );
       _loadDetails();
       _connect();
+    } on StateError catch (exception) {
+      error = exception.message;
     } catch (_) {
       error =
-          'Não foi possível iniciar a partida. Confira o servidor e a rede Wi-Fi.';
+          'Não foi possível iniciar a partida. Confira sua conexão com a internet e tente novamente.';
     } finally {
       loading = false;
       notifyListeners();
@@ -56,7 +58,8 @@ class GameController extends ChangeNotifier {
   }
 
   void _loadDetails() {
-    history = session?.completedCheckpoints
+    history =
+        session?.completedCheckpoints
             .map((id) => Checkpoint(id: id, hint: 'Pista concluída'))
             .toList(growable: false) ??
         const [];
@@ -117,8 +120,12 @@ class GameController extends ChangeNotifier {
       await _repository.endGame();
       await clear();
       return true;
+    } on StateError catch (exception) {
+      error = exception.message;
+      return false;
     } catch (_) {
-      error = 'Nao foi possivel encerrar a partida. Confira o servidor e a rede Wi-Fi.';
+      error =
+          'Não foi possível encerrar a partida. Confira sua conexão com a internet e tente novamente.';
       return false;
     } finally {
       loading = false;
