@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
 import 'package:go_router/go_router.dart';
@@ -7,6 +10,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'game_controller.dart';
 import 'game_domain.dart';
 import 'radar_controller.dart';
+import 'room_lobby.dart';
 
 const green = Color(0xff95C11F),
     dark = Color(0xff6F981A),
@@ -19,12 +23,16 @@ final gameProvider = ChangeNotifierProvider(
 );
 final radarProvider = ChangeNotifierProvider((ref) => RadarController());
 
-void main() => runApp(const ProviderScope(child: TreasureApp()));
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(const ProviderScope(child: TreasureApp()));
+}
 
 class TreasureApp extends StatelessWidget {
   const TreasureApp({super.key});
   @override
   Widget build(BuildContext context) => MaterialApp.router(
+    title: 'Caça Ouro',
     debugShowCheckedModeBanner: false,
     theme: ThemeData(
       useMaterial3: true,
@@ -35,93 +43,58 @@ class TreasureApp extends StatelessWidget {
     routerConfig: GoRouter(
       routes: [
         GoRoute(path: '/', builder: (context, state) => const StartScreen()),
-        GoRoute(path: '/game', builder: (context, state) => const DashboardScreen()),
-        GoRoute(path: '/game/radar', builder: (context, state) => const RadarScreen()),
+        GoRoute(
+          path: '/game',
+          builder: (context, state) => const DashboardScreen(),
+        ),
+        GoRoute(
+          path: '/game/radar',
+          builder: (context, state) => const RadarScreen(),
+        ),
       ],
     ),
   );
 }
 
-class StartScreen extends ConsumerWidget {
+class StartScreen extends ConsumerStatefulWidget {
   const StartScreen({super.key});
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<StartScreen> createState() => _StartScreenState();
+}
+
+class _StartScreenState extends ConsumerState<StartScreen> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      await ref.read(gameProvider).restore();
+      _openGame();
+    });
+  }
+
+  void _openGame() {
+    if (mounted && ref.read(gameProvider).session != null) context.go('/game');
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final game = ref.watch(gameProvider);
-    return Scaffold(
-      body: Container(
-        color: Colors.white,
-        child: SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.all(24),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Row(
-                  children: [
-                    Icon(Icons.explore_outlined, color: dark),
-                    SizedBox(width: 8),
-                    Text(
-                      'STR · CAÇA AO TESOURO',
-                      style: TextStyle(
-                        color: dark,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ],
-                ),
-                const Spacer(),
-                const Text(
-                  'A aventura começa agora.',
-                  style: TextStyle(
-                    fontSize: 34,
-                    height: 1.15,
-                    fontWeight: FontWeight.w600,
-                    color: dark,
-                  ),
-                ),
-                const SizedBox(height: 16),
-                const Text(
-                  'Siga as pistas, encontre cada ponto e descubra o tesouro.',
-                    style: TextStyle(fontSize: 16, color: muted),
-                ),
-                const Spacer(),
-                const Center(
-                  child: Icon(
-                    Icons.map_outlined,
-                    color: green,
-                    size: 130,
-                  ),
-                ),
-                const Spacer(),
-                if (game.error != null) Notice(game.error!),
-                const SizedBox(height: 12),
-                SizedBox(
-                  width: double.infinity,
-                  height: 56,
-                  child: FilledButton(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: dark,
-                      foregroundColor: Colors.white,
-                    ),
-                    onPressed: game.loading
-                        ? null
-                        : () async {
-                            await ref.read(gameProvider).start();
-                            if (context.mounted &&
-                                ref.read(gameProvider).session != null) {
-                              context.go('/game');
-                            }
-                          },
-                    child: game.loading
-                        ? const CircularProgressIndicator()
-                        : const Text('Iniciar jogo'),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
+    return RoomLobby(
+      loading: game.loading,
+      error: game.error,
+      onCreate: () async {
+        await game.create();
+        _openGame();
+      },
+      onJoin: (code) async {
+        await game.join(code);
+        _openGame();
+      },
+      onRestore: () async {
+        await game.restore();
+        _openGame();
+      },
     );
   }
 }
@@ -151,25 +124,63 @@ class _DashboardState extends ConsumerState<DashboardScreen> {
         body: Center(
           child: game.loading
               ? const CircularProgressIndicator()
-              : FilledButton(
-                  onPressed: () => context.go('/'),
-                  child: const Text('Iniciar uma partida'),
+              : Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (game.error != null) Notice(game.error!),
+                      const SizedBox(height: 16),
+                      FilledButton(
+                        onPressed: () => context.go('/'),
+                        child: const Text('Voltar ao início'),
+                      ),
+                    ],
+                  ),
                 ),
         ),
       );
     }
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Sua aventura'),
+        title: const Text('Caça Ouro'),
         actions: [
           Connection(game.socketStatus),
           IconButton(
-            tooltip: 'Encerrar jogo',
-            icon: const Icon(Icons.stop_circle_outlined),
+            tooltip: !game.isOrganizer ? 'Sair da partida' : 'Encerrar jogo',
+            icon: Icon(
+              !game.isOrganizer ? Icons.logout : Icons.stop_circle_outlined,
+            ),
             onPressed: game.loading
                 ? null
                 : () async {
-                    final ended = await ref.read(gameProvider).end();
+                    final controller = ref.read(gameProvider);
+                    if (!game.isOrganizer) {
+                      await controller.clear();
+                      if (context.mounted) context.go('/');
+                      return;
+                    }
+                    final confirmed = await showDialog<bool>(
+                      context: context,
+                      builder: (context) => AlertDialog(
+                        title: const Text('Encerrar sala?'),
+                        content: const Text(
+                          'A partida será encerrada para todos. Um novo jogo terá outro código e o tempo começará do zero.',
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(context, false),
+                            child: const Text('Cancelar'),
+                          ),
+                          FilledButton(
+                            onPressed: () => Navigator.pop(context, true),
+                            child: const Text('Encerrar'),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (confirmed != true) return;
+                    final ended = await controller.end();
                     if (ended && context.mounted) context.go('/');
                   },
           ),
@@ -186,7 +197,17 @@ class _DashboardState extends ConsumerState<DashboardScreen> {
             style: const TextStyle(fontSize: 28, fontWeight: FontWeight.w600),
           ),
           const SizedBox(height: 20),
+          RoomCard(code: game.roomCode!, isOrganizer: game.isOrganizer),
+          const SizedBox(height: 16),
           ProgressCard(s),
+          if (game.error != null) Notice(game.error!),
+          if (!game.isOrganizer)
+            const Padding(
+              padding: EdgeInsets.only(top: 12),
+              child: Notice(
+                'Você participa desta sala. Sair mantém o jogo dos outros participantes.',
+              ),
+            ),
           const SizedBox(height: 16),
           Row(
             children: [
@@ -339,6 +360,74 @@ class _RadarState extends ConsumerState<RadarScreen> {
   }
 }
 
+class RoomCard extends StatelessWidget {
+  const RoomCard({super.key, required this.code, required this.isOrganizer});
+  final String code;
+  final bool isOrganizer;
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.all(20),
+    decoration: BoxDecoration(
+      color: green.withValues(alpha: .12),
+      borderRadius: BorderRadius.circular(24),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Icon(
+              isOrganizer
+                  ? Icons.manage_accounts_outlined
+                  : Icons.group_outlined,
+              color: dark,
+            ),
+            const SizedBox(width: 8),
+            Text(
+              isOrganizer ? 'Organizador' : 'Participante',
+              style: const TextStyle(fontWeight: FontWeight.w600, color: dark),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        const Text('Código da sala', style: TextStyle(color: muted)),
+        Row(
+          children: [
+            Expanded(
+              child: SelectableText(
+                code,
+                style: const TextStyle(
+                  fontSize: 28,
+                  letterSpacing: 4,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Copiar código',
+              icon: const Icon(Icons.copy_outlined),
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: code));
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Código copiado')),
+                  );
+                }
+              },
+            ),
+          ],
+        ),
+        Text(
+          isOrganizer
+              ? 'Compartilhe este código para sua turma entrar.'
+              : 'O progresso e o tempo são compartilhados pela sala.',
+          style: const TextStyle(fontSize: 12, color: muted),
+        ),
+      ],
+    ),
+  );
+}
+
 class CardBox extends StatelessWidget {
   const CardBox({super.key, required this.child});
   final Widget child;
@@ -353,9 +442,59 @@ class CardBox extends StatelessWidget {
   );
 }
 
-class ProgressCard extends StatelessWidget {
-  const ProgressCard(this.s, {super.key});
+class ProgressCard extends StatefulWidget {
+  const ProgressCard(this.s, {super.key, this.now});
   final GameSession s;
+  final DateTime Function()? now;
+
+  @override
+  State<ProgressCard> createState() => _ProgressCardState();
+}
+
+class _ProgressCardState extends State<ProgressCard>
+    with WidgetsBindingObserver {
+  Timer? _ticker;
+  GameSession get s => widget.s;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _syncTicker();
+  }
+
+  @override
+  void didUpdateWidget(covariant ProgressCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncTicker();
+  }
+
+  void _syncTicker() {
+    _ticker?.cancel();
+    if (s.status == GameStatus.running && s.startedAt != null) {
+      _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
+        setState(() {});
+      });
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      setState(() {});
+      _syncTicker();
+    } else {
+      _ticker?.cancel();
+    }
+  }
+
+  @override
+  void dispose() {
+    _ticker?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) => CardBox(
     child: Column(
@@ -370,7 +509,12 @@ class ProgressCard extends StatelessWidget {
           '${s.completedCheckpoints.length} de ${s.totalCheckpoints} pistas',
           style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w600),
         ),
-        Text(time(s.elapsedSeconds), style: const TextStyle(color: muted)),
+        Text(
+          s.startedAt == null && s.elapsedSeconds == 0
+              ? 'Tempo da partida indisponível'
+              : '${s.status == GameStatus.finished ? 'Tempo final' : 'Tempo de partida'}: ${time(s.elapsedAt(widget.now?.call() ?? DateTime.now()))}',
+          style: const TextStyle(color: muted),
+        ),
         const SizedBox(height: 14),
         LinearProgressIndicator(
           value: s.progress,

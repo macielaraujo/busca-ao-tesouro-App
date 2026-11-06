@@ -5,67 +5,95 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   late Dio dio;
   late List<RequestOptions> requests;
-
+  var errorStatus = 0;
   setUp(() {
+    errorStatus = 0;
     requests = [];
     dio = Dio(BaseOptions(baseUrl: AppConfig.baseUrl));
     dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) {
           requests.add(options);
+          if (errorStatus != 0) {
+            handler.reject(
+              DioException(
+                requestOptions: options,
+                response: Response(
+                  requestOptions: options,
+                  statusCode: errorStatus,
+                  data: {'message': 'Sala não encontrada ou encerrada.'},
+                ),
+              ),
+            );
+            return;
+          }
+          final game = {
+            'gameId': 'game-001',
+            'roomCode': 'AB3K7P',
+            'status': 'RUNNING',
+            'total': 3,
+          };
           handler.resolve(
             Response(
               requestOptions: options,
               statusCode: 200,
-              data: {
-                'gameId': 'game-001',
-                'status': options.path.endsWith('/start') ? 'RUNNING' : 'IDLE',
-                'total': 3,
-              },
+              data: options.method == 'GET'
+                  ? game
+                  : {
+                      'roomCode': 'AB3K7P',
+                      'role': options.path.endsWith('/join')
+                          ? 'participant'
+                          : 'organizer',
+                      'accessToken': 'room-token',
+                      'game': game,
+                    },
             ),
           );
         },
       ),
     );
   });
-
   tearDown(() => dio.close(force: true));
 
   test(
-    'autentica início e encerramento sem enviar token na consulta',
+    'cria e entra sem segredo administrativo; consulta e fim autenticam a sala',
     () async {
-      final repository = ApiGameRepository(dio: dio, adminToken: 'test-admin');
-
-      final session = await repository.startGame();
-      await repository.state(session.gameId);
-      await repository.endGame();
-
-      expect(session.status, GameStatus.running);
-      expect(requests.map((request) => request.method), [
-        'POST',
-        'GET',
-        'POST',
+      final repository = ApiGameRepository(dio: dio);
+      final owner = await repository.createRoom();
+      final participant = await repository.joinRoom(' ab3k7p ');
+      await repository.state(participant.access);
+      await repository.endRoom(owner.access);
+      expect(owner.access.role, RoomRole.organizer);
+      expect(participant.access.role, RoomRole.participant);
+      expect(requests.map((r) => r.path), [
+        '/api/rooms',
+        '/api/rooms/join',
+        '/api/rooms/AB3K7P',
+        '/api/rooms/AB3K7P/end',
       ]);
-      expect(requests.map((request) => request.path), [
-        '/api/game/start',
-        '/api/game',
-        '/api/game/end',
-      ]);
-      expect(requests[0].headers['x-admin-token'], 'test-admin');
-      expect(requests[1].headers.containsKey('x-admin-token'), isFalse);
-      expect(requests[2].headers['x-admin-token'], 'test-admin');
+      expect(requests[1].data, {'code': 'AB3K7P'});
+      expect(requests[0].headers.containsKey('Authorization'), isFalse);
+      expect(requests[1].headers.containsKey('Authorization'), isFalse);
+      expect(requests[2].headers['Authorization'], 'Bearer room-token');
+      expect(requests[3].headers['Authorization'], 'Bearer room-token');
+      expect(
+        requests.every((r) => !r.headers.containsKey('x-admin-token')),
+        isTrue,
+      );
     },
   );
 
-  test('bloqueia operações administrativas sem token antes da rede', () async {
-    final repository = ApiGameRepository(dio: dio, adminToken: '  ');
-
-    await expectLater(repository.startGame(), throwsStateError);
-    await expectLater(repository.endGame(), throwsStateError);
-    expect(requests, isEmpty);
-
-    final session = await repository.state('game-001');
-    expect(session.gameId, 'game-001');
-    expect(requests.single.headers.containsKey('x-admin-token'), isFalse);
+  test('resposta de sala encerrada preserva a mensagem do servidor', () async {
+    errorStatus = 404;
+    await expectLater(
+      ApiGameRepository(dio: dio).joinRoom('AB3K7P'),
+      throwsA(
+        isA<RoomUnavailable>().having(
+          (e) => e.message,
+          'message',
+          contains('encerrada'),
+        ),
+      ),
+    );
   });
 }

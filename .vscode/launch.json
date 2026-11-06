@@ -2,10 +2,10 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "App com backend Render",
+      "name": "Caça Ouro com backend Render",
       "request": "launch",
       "type": "dart",
-      "toolArgs": ["--dart-define-from-file=config/app.local.json"]
+      "toolArgs": ["--dart-define-from-file=config/app.public.json"]
     }
   ]
 }

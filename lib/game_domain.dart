@@ -6,6 +6,54 @@ enum GameStatus { idle, running, finished, error }
 
 enum SocketStatus { disconnected, connecting, connected, reconnecting, error }
 
+enum RoomRole { organizer, participant }
+
+class RoomUnavailable extends StateError {
+  RoomUnavailable(super.message);
+}
+
+class RoomAccess {
+  const RoomAccess({
+    required this.code,
+    required this.token,
+    required this.role,
+  });
+  final String code;
+  final String token;
+  final RoomRole role;
+  Map<String, dynamic> toJson() => {
+    'roomCode': code,
+    'accessToken': token,
+    'role': role.name,
+  };
+  factory RoomAccess.fromJson(Map<String, dynamic> json) {
+    final code = json['roomCode']?.toString() ?? '';
+    final token = json['accessToken']?.toString() ?? '';
+    if (!RegExp(r'^[A-Z2-9]{6}$').hasMatch(code) ||
+        token.isEmpty ||
+        !['organizer', 'participant'].contains(json['role'])) {
+      throw const FormatException('Acesso à sala inválido.');
+    }
+    return RoomAccess(
+      code: code,
+      token: token,
+      role: json['role'] == 'organizer'
+          ? RoomRole.organizer
+          : RoomRole.participant,
+    );
+  }
+}
+
+class RoomSession {
+  const RoomSession({required this.access, required this.game});
+  final RoomAccess access;
+  final GameSession game;
+  factory RoomSession.fromJson(Map<String, dynamic> json) => RoomSession(
+    access: RoomAccess.fromJson(json),
+    game: GameSession.fromJson(asMap(json['game'])),
+  );
+}
+
 enum ProximityLevel { veryFar, far, approaching, near, veryNear, hot }
 
 class AppConfig {
@@ -18,7 +66,6 @@ class AppConfig {
     'SOCKET_URL',
     defaultValue: baseUrl,
   );
-  static const adminToken = String.fromEnvironment('ADMIN_TOKEN');
   // Permite aguardar a inicialização do backend hospedado.
   static const requestTimeout = Duration(seconds: 90);
 }
@@ -33,6 +80,8 @@ class GameSession {
     required this.currentHint,
     required this.elapsedSeconds,
     this.startedAt,
+    this.finishedAt,
+    this.roomCode,
   });
   final String gameId;
   final GameStatus status;
@@ -42,6 +91,17 @@ class GameSession {
   final String currentHint;
   final int elapsedSeconds;
   final DateTime? startedAt;
+  final DateTime? finishedAt;
+  final String? roomCode;
+
+  /// Tempo total da partida, inclusive enquanto o app está em segundo plano.
+  int elapsedAt(DateTime now) {
+    if (status != GameStatus.running || startedAt == null) {
+      return elapsedSeconds;
+    }
+    return now.difference(startedAt!).inSeconds.clamp(0, 1 << 31);
+  }
+
   int get remaining => (totalCheckpoints - completedCheckpoints.length).clamp(
     0,
     totalCheckpoints,
@@ -51,6 +111,7 @@ class GameSession {
       : completedCheckpoints.length / totalCheckpoints;
   factory GameSession.fromJson(Map<String, dynamic> json) => GameSession(
     gameId: json['gameId']?.toString() ?? '',
+    roomCode: json['roomCode']?.toString(),
     status: gameStatus(json['status']?.toString()),
     currentCheckpoint: asInt(
       json['activeCheckpointId'] ?? json['currentCheckpoint'],
@@ -63,8 +124,18 @@ class GameSession {
             .toList(growable: false),
     currentHint:
         json['clue']?.toString() ?? json['currentHint']?.toString() ?? '',
-    elapsedSeconds: _elapsedSeconds(json['startedAt']),
+    elapsedSeconds: json['elapsedSeconds'] != null
+        ? asInt(json['elapsedSeconds']).clamp(0, 1 << 31)
+        : _elapsedSeconds(
+            json['startedAt'],
+            json['finishedAt'] ?? json['completedAt'] ?? json['endedAt'],
+          ),
     startedAt: DateTime.tryParse(json['startedAt']?.toString() ?? ''),
+    finishedAt: DateTime.tryParse(
+      (json['finishedAt'] ?? json['completedAt'] ?? json['endedAt'])
+              ?.toString() ??
+          '',
+    ),
   );
 }
 
@@ -121,16 +192,16 @@ ProximityLevel proximityFor(double rssi) {
 }
 
 abstract class GameRepository {
-  Future<GameSession> startGame();
-  Future<void> endGame();
-  Future<GameSession> state(String gameId);
-  Stream<Map<String, dynamic>> watch(String gameId);
+  Future<RoomSession> createRoom();
+  Future<RoomSession> joinRoom(String code);
+  Future<void> endRoom(RoomAccess access);
+  Future<GameSession> state(RoomAccess access);
+  Stream<Map<String, dynamic>> watch(RoomAccess access);
 }
 
 class ApiGameRepository implements GameRepository {
-  ApiGameRepository({Dio? dio, String adminToken = AppConfig.adminToken})
-    : _adminToken = adminToken,
-      _dio =
+  ApiGameRepository({Dio? dio})
+    : _dio =
           dio ??
           Dio(
             BaseOptions(
@@ -140,32 +211,65 @@ class ApiGameRepository implements GameRepository {
             ),
           );
   final Dio _dio;
-  final String _adminToken;
+  Options _options(RoomAccess access) =>
+      Options(headers: {'Authorization': 'Bearer ${access.token}'});
 
-  Options _adminOptions() {
-    if (_adminToken.trim().isEmpty) {
+  Future<T> _request<T>(Future<T> Function() request) async {
+    try {
+      return await request();
+    } on DioException catch (error) {
+      final data = error.response?.data;
+      if (data is Map && data['message'] is String) {
+        if ([403, 404].contains(error.response?.statusCode)) {
+          throw RoomUnavailable(data['message'] as String);
+        }
+        throw StateError(data['message'] as String);
+      }
+      if (error.response?.statusCode == 404) {
+        throw StateError(
+          'O servidor ainda não oferece salas. Atualize o servidor antes de usar esta versão.',
+        );
+      }
       throw StateError(
-        'Configure ADMIN_TOKEN para iniciar ou encerrar partidas.',
+        'Não foi possível acessar a sala. Confira sua internet e tente novamente.',
       );
     }
-    return Options(headers: {'x-admin-token': _adminToken});
   }
 
   @override
-  Future<GameSession> startGame() async => GameSession.fromJson(
-    asMap((await _dio.post('/api/game/start', options: _adminOptions())).data),
+  Future<RoomSession> createRoom() => _request(
+    () async =>
+        RoomSession.fromJson(asMap((await _dio.post('/api/rooms')).data)),
   );
   @override
-  Future<void> endGame() async {
-    await _dio.post('/api/game/end', options: _adminOptions());
-  }
+  Future<RoomSession> joinRoom(String code) => _request(
+    () async => RoomSession.fromJson(
+      asMap(
+        (await _dio.post(
+          '/api/rooms/join',
+          data: {'code': code.trim().toUpperCase()},
+        )).data,
+      ),
+    ),
+  );
+  @override
+  Future<void> endRoom(RoomAccess access) => _request(() async {
+    await _dio.post('/api/rooms/${access.code}/end', options: _options(access));
+  });
+  @override
+  Future<GameSession> state(RoomAccess access) => _request(
+    () async => GameSession.fromJson(
+      asMap(
+        (await _dio.get(
+          '/api/rooms/${access.code}',
+          options: _options(access),
+        )).data,
+      ),
+    ),
+  );
 
   @override
-  Future<GameSession> state(String gameId) async =>
-      GameSession.fromJson(asMap((await _dio.get('/api/game')).data));
-
-  @override
-  Stream<Map<String, dynamic>> watch(String gameId) {
+  Stream<Map<String, dynamic>> watch(RoomAccess access) {
     late io.Socket socket;
     late StreamController<Map<String, dynamic>> controller;
     controller = StreamController<Map<String, dynamic>>(
@@ -174,6 +278,7 @@ class ApiGameRepository implements GameRepository {
           AppConfig.socketUrl,
           io.OptionBuilder()
               .setTransports(['websocket'])
+              .setAuth({'code': access.code, 'token': access.token})
               .setTimeout(AppConfig.requestTimeout.inMilliseconds)
               .enableForceNew()
               .enableReconnection()
@@ -182,6 +287,10 @@ class ApiGameRepository implements GameRepository {
         );
         socket.onConnect((_) => controller.add({'type': 'SOCKET_CONNECTED'}));
         socket.on('game:state', (data) => controller.add(asMap(data)));
+        socket.on(
+          'room:closed',
+          (data) => controller.add({'type': 'ROOM_CLOSED', ...asMap(data)}),
+        );
         socket.onDisconnect(
           (_) => controller.add({'type': 'SOCKET_DISCONNECTED'}),
         );
@@ -196,11 +305,10 @@ class ApiGameRepository implements GameRepository {
   }
 }
 
-int _elapsedSeconds(dynamic startedAt) {
+int _elapsedSeconds(dynamic startedAt, dynamic finishedAt) {
   final start = DateTime.tryParse(startedAt?.toString() ?? '');
-  return start == null
-      ? 0
-      : DateTime.now().difference(start).inSeconds.clamp(0, 1 << 31);
+  final end = DateTime.tryParse(finishedAt?.toString() ?? '') ?? DateTime.now();
+  return start == null ? 0 : end.difference(start).inSeconds.clamp(0, 1 << 31);
 }
 
 Map<String, dynamic> asMap(dynamic value) =>
